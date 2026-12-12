@@ -4,6 +4,9 @@
 
 set -euo pipefail
 
+# The sentinel holds the child's last reply: files 0600 (they live in a private 0700 folder made by the parent).
+umask 077
+
 # Read JSON input from stdin
 input=$(cat)
 

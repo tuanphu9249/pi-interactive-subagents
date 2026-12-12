@@ -1,6 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
@@ -15,6 +14,11 @@ import {
   rexSendEscape,
 } from "./rex.ts";
 import { removeRexLabels, writeRexLabels } from "./rex-labels.ts";
+import { buildLaunchScript, shellEscape } from "./shell.ts";
+import { privateScriptsDir } from "./private-state.ts";
+import { isRepoTrusted, trustedReposFile } from "./trust.ts";
+
+export { shellEscape };
 
 /**
  * Multiplexer backends. Inside the Herdr app (HC_TERMINAL_ID set) the Herdr Core
@@ -109,17 +113,13 @@ export function isMuxAvailable(): boolean {
 export function muxSetupHint(): string {
   const herdr = "Run pi inside the Herdr app (HC_TERMINAL_ID must be set and `hc` and `herdr-app` must be on PATH)";
   if (!hasCommand("rex")) return `${herdr}.`;
-  return `${herdr} or inside Rex (REX_SESSION and REX_BLOCK must be set).`;
+  return `${herdr} or inside Rex (REX_BLOCK must be set).`;
 }
 
 function requireMuxBackend(): MuxBackend {
   const backend = getMuxBackend();
   if (!backend) throw new Error(`No terminal multiplexer is available. ${muxSetupHint()}`);
   return backend;
-}
-
-export function shellEscape(s: string): string {
-  return "'" + s.replace(/'/g, "'\\''") + "'";
 }
 
 // ---------------------------------------------------------------------------
@@ -184,7 +184,12 @@ export function loadLayoutSettings(cwd: string = process.cwd()): LayoutSettings 
     agentDir = getAgentDir();
   } catch {}
   const global = agentDir ? readSettingsFile(join(agentDir, "settings.json")) : {};
-  const project = readSettingsFile(join(cwd, ".pi", "settings.json"));
+  // A repo's `.pi/settings.json` can set childExtensions, defaultModel and providerMap, so Pi's own
+  // project trust applies to it (Pi's trust.json, or the allow-list file). Untrusted repo: ignored.
+  const project =
+    agentDir && isRepoTrusted(cwd, { piTrustFile: join(agentDir, "trust.json"), allowFile: trustedReposFile() })
+      ? readSettingsFile(join(cwd, ".pi", "settings.json"))
+      : {};
   return {
     layout: "split",
     maxSplitChildren: DEFAULT_MAX_SPLIT_CHILDREN,
@@ -523,22 +528,11 @@ export function sendLongCommand(
 ): string {
   const scriptPath =
     options?.scriptPath ??
-    join(
-      tmpdir(),
-      "pi-subagent-scripts",
-      `cmd-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.sh`,
-    );
+    join(privateScriptsDir(), `cmd-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.sh`);
   mkdirSync(dirname(scriptPath), { recursive: true });
 
-  const scriptParts = ["#!/bin/bash"];
-  if (options?.scriptPreamble) {
-    scriptParts.push(options.scriptPreamble.trimEnd());
-  }
-  scriptParts.push(command);
-
-  writeFileSync(scriptPath, scriptParts.join("\n") + "\n", {
-    mode: 0o755,
-  });
+  // 0700: the script holds the task text. Preamble lines are forced into comments (see shellComment).
+  writeFileSync(scriptPath, buildLaunchScript(command, options?.scriptPreamble), { mode: 0o700 });
   sendCommand(surface, `bash ${shellEscape(scriptPath)}`);
   return scriptPath;
 }

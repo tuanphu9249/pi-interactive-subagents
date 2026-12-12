@@ -11,11 +11,12 @@ import {
   existsSync,
   mkdirSync,
   copyFileSync,
-  unlinkSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { appendInboxMessage, getSubagentInboxFile } from "./steer.ts";
 import { parseExtensionsField, resolveChildExtensions } from "./child-extensions.ts";
+import { createClaudeRunDir, removeClaudeRunDir, type ClaudeRunPaths } from "./private-state.ts";
+import { decideLocalAgentDir, trustedReposFile } from "./trust.ts";
 import {
   isMuxAvailable,
   muxSetupHint,
@@ -218,6 +219,14 @@ function resolveDenyTools(agentDefs: AgentDefaults | null): Set<string> {
   return denied;
 }
 
+/** Tools the current process is denied (PI_DENY_TOOLS). A child inherits them. */
+function inheritedDenyTools(env: NodeJS.ProcessEnv): string[] {
+  return (env.PI_DENY_TOOLS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 /** Resolve the global agent config directory, respecting PI_CODING_AGENT_DIR. */
 function getAgentConfigDir(): string {
   return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
@@ -323,7 +332,13 @@ function discoverAgentDefinitions(): ListedAgentDefinition[] {
 function resolveSubagentPaths(
   params: Static<typeof SubagentParams>,
   agentDefs: AgentDefaults | null,
-): { effectiveCwd: string | null; localAgentDir: string | null; effectiveAgentDir: string } {
+): {
+  effectiveCwd: string | null;
+  localAgentDir: string | null;
+  effectiveAgentDir: string;
+  /** One line when a repo-local `.pi/agent` exists but was not used (untrusted or unsafe). */
+  localAgentNote?: string;
+} {
   const rawCwd = params.cwd ?? agentDefs?.cwd ?? null;
   const cwdIsFromAgent = !params.cwd && agentDefs?.cwd != null;
   const cwdBase = cwdIsFromAgent ? getAgentConfigDir() : process.cwd();
@@ -332,10 +347,15 @@ function resolveSubagentPaths(
       ? rawCwd
       : join(cwdBase, rawCwd)
     : null;
-  const localAgentDir = effectiveCwd ? join(effectiveCwd, ".pi", "agent") : null;
-  const effectiveAgentDir =
-    localAgentDir && existsSync(localAgentDir) ? localAgentDir : getAgentConfigDir();
-  return { effectiveCwd, localAgentDir, effectiveAgentDir };
+  // A repo-local `.pi/agent` becomes the child's config root only when the repo is trusted and the
+  // folder is safe (see trust.ts). Otherwise the child uses the user's own agent folder.
+  const decision = decideLocalAgentDir(effectiveCwd, getAgentConfigDir(), {
+    piTrustFile: join(getAgentConfigDir(), "trust.json"),
+    allowFile: trustedReposFile(),
+  });
+  const localAgentDir = decision.dir;
+  const effectiveAgentDir = localAgentDir ?? getAgentConfigDir();
+  return { effectiveCwd, localAgentDir, effectiveAgentDir, localAgentNote: decision.note };
 }
 
 function getDefaultSessionDirFor(cwd: string, agentDir: string): string {
@@ -557,6 +577,10 @@ interface RunningSubagent {
   stopped?: boolean;
   cli?: string;
   sentinelFile?: string;
+  /** Private folder that holds the Claude sentinel files; removed when the child ends. */
+  runDir?: string;
+  /** One line for the spawn result (for example: a repo-local config folder was not used). */
+  notice?: string;
   statusState: SubagentStatusState;
   /**
    * When true, status transitions (stalled/recovered) do not wake the parent
@@ -1233,6 +1257,8 @@ function resolveResumeLaunchBehavior(params: { autoExit?: boolean }): { autoExit
 }
 
 export const __test__ = {
+  inheritedDenyTools,
+  resolveSubagentPaths,
   setProjectTrustOverride: (value: boolean | undefined) => {
     projectTrustOverride = value;
   },
@@ -1306,7 +1332,9 @@ async function launchSubagent(
   const sessionId = ctx.sessionManager.getSessionId();
   const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
 
-  const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs);
+  const { effectiveCwd, localAgentDir, effectiveAgentDir, localAgentNote } = resolveSubagentPaths(params, agentDefs);
+  // Claude child: private folder for the sentinel files. Made before the pane, so a failure leaves no pane.
+  const claudeRun: ClaudeRunPaths | null = agentDefs?.cli === "claude" ? createClaudeRunDir(id) : null;
   const targetCwdForSession = effectiveCwd ?? ctx.cwd;
   const sessionDir = getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
 
@@ -1362,7 +1390,8 @@ async function launchSubagent(
   const summaryInstruction = effectiveAutoExit
     ? "Your FINAL assistant message should summarize what you accomplished."
     : "Your FINAL assistant message (before calling subagent_done or before the user exits) should summarize what you accomplished.";
-  const denySet = resolveDenyTools(agentDefs);
+  // A child never gets a tool its parent is denied: the parent's own PI_DENY_TOOLS carries over.
+  const denySet = new Set([...resolveDenyTools(agentDefs), ...inheritedDenyTools(process.env)]);
   const identity = agentDefs?.body ?? params.systemPrompt ?? null;
   const systemPromptMode = agentDefs?.systemPromptMode;
   const identityInSystemPrompt = systemPromptMode && identity;
@@ -1372,13 +1401,17 @@ async function launchSubagent(
     : `${roleBlock}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
   // ── Claude Code CLI path ──
   if (agentDefs?.cli === "claude") {
-    const sentinelFile = `/tmp/pi-claude-${id}-done`;
+    const sentinelFile = claudeRun!.sentinel;
     const pluginDir = join(SUBAGENTS_DIR, "plugin");
 
     const cmdParts: string[] = [];
     cmdParts.push(`PI_CLAUDE_SENTINEL=${shellEscape(sentinelFile)}`);
     cmdParts.push("claude");
-    cmdParts.push("--dangerously-skip-permissions");
+    // Off by default: the child keeps the permission mode and the hooks of the user's Claude Code
+    // settings. Set PI_SUBAGENT_CLAUDE_SKIP_PERMISSIONS=1 to start it with every prompt off.
+    if (process.env.PI_SUBAGENT_CLAUDE_SKIP_PERMISSIONS === "1") {
+      cmdParts.push("--dangerously-skip-permissions");
+    }
 
     if (existsSync(pluginDir)) {
       cmdParts.push("--plugin-dir", shellEscape(pluginDir));
@@ -1432,6 +1465,8 @@ async function launchSubagent(
       launchScriptFile,
       cli: "claude",
       sentinelFile,
+      runDir: claudeRun!.dir,
+      ...(localAgentNote ? { notice: localAgentNote } : {}),
       interactive: effectiveInteractive,
       statusState: createStatusState({
         source: "claude",
@@ -1485,7 +1520,7 @@ async function launchSubagent(
 
   // If the target cwd has its own .pi/agent/, use that as the config root.
   // Otherwise propagate the current/global agent dir.
-  if (localAgentDir && existsSync(localAgentDir)) {
+  if (localAgentDir) {
     envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(localAgentDir)}`);
   } else if (process.env.PI_CODING_AGENT_DIR) {
     envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(process.env.PI_CODING_AGENT_DIR)}`);
@@ -1574,6 +1609,7 @@ async function launchSubagent(
     inboxFile,
     ...(params.taskId ? { taskId: params.taskId } : {}),
     interactive: effectiveInteractive,
+    ...(localAgentNote ? { notice: localAgentNote } : {}),
     statusState: createStatusState({
       source: "pi",
       startTimeMs: startTime,
@@ -1654,9 +1690,8 @@ async function watchSubagent(
       let sessionId: string | null = null;
       if (running.sentinelFile) {
         sessionId = copyClaudeSession(running.sentinelFile);
-        try { unlinkSync(running.sentinelFile); } catch {}
-        try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
+      if (running.runDir) removeClaudeRunDir(running.runDir);
 
       closeSurface(surface);
       runningSubagents.delete(running.id);
@@ -1703,6 +1738,7 @@ async function watchSubagent(
       closeSurface(surface);
     } catch {}
     runningSubagents.delete(running.id);
+    if (running.runDir) removeClaudeRunDir(running.runDir);
 
     if (signal.aborted) {
       return {
@@ -2012,7 +2048,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 `Sub-agent "${params.name}" launched and is now running in the background. ` +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
-                `Until then, move on to other work or tell the user you're waiting.`,
+                `Until then, move on to other work or tell the user you're waiting.` +
+                (running.notice ? `\nNote: ${running.notice}` : ""),
             },
           ],
           details: {
@@ -2301,6 +2338,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const resumeEnvParts: string[] = [];
         if (process.env.PI_CODING_AGENT_DIR) {
           resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(process.env.PI_CODING_AGENT_DIR)}`);
+        }
+        const resumeDeny = inheritedDenyTools(process.env);
+        if (resumeDeny.length > 0) {
+          resumeEnvParts.push(`PI_DENY_TOOLS=${shellEscape(resumeDeny.join(","))}`);
         }
         resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
         resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(params.sessionPath)}`);

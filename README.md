@@ -38,7 +38,7 @@ Layout (new children only):
 - `split` (default): children stack in one column to the right of the parent pane. The child column takes `splitRatio` of the width (default `1/3`; the parent keeps the rest). After `maxSplitChildren` (default 4) live children, new ones go to the tab.
 - `tab`: children go into one shared tab named "Subagents" in the parent's space.
 
-Herdr moves focus to a new split pane; the extension returns focus right after each split to the pane you had focused (read from `herdr-app status`, so it works across workspaces). If nothing was focused, it does not refocus. If status fails, it refocuses the parent pane. Set defaults in `~/.pi/agent/settings.json` (or project `.pi/settings.json`):
+Herdr moves focus to a new split pane; the extension returns focus right after each split to the pane you had focused (read from `herdr-app status`, so it works across workspaces). If nothing was focused, it does not refocus. If status fails, it refocuses the parent pane. Set defaults in `~/.pi/agent/settings.json` (or project `.pi/settings.json`, read only when the project is trusted: see [Security](#security)):
 
 ```json
 { "hc-subagents": { "layout": "split", "maxSplitChildren": 4, "splitRatio": 0.33 } }
@@ -207,6 +207,30 @@ The user can steer from the parent session with `/steer <name> <text>`.
 After an interrupt, the widget immediately moves the child back to `waiting`, and stale pre-interrupt snapshots are ignored. Interrupt is a turn-level cancel, not a way to end a session; use `stop` for that.
 
 > **Note:** Only Pi-backed subagents are supported. Claude-backed runs return an "unsupported" error.
+
+---
+
+## Security
+
+**Claude Code children.** An agent with `cli: claude` (for example the bundled `claude-code`) starts `claude` with your own Claude Code permission mode, settings and hooks. The fork adds only `--plugin-dir` (a Stop hook that signals the end), `--model`, `--append-system-prompt` and `--resume`. It sets no permission mode, no tool list and no settings override. A permission prompt shows in the child's pane and waits for you; the parent keeps polling once per second and reports no result until the child ends or its Stop hook fires.
+
+To start Claude Code children with every permission prompt off (`--dangerously-skip-permissions`), set `PI_SUBAGENT_CLAUDE_SKIP_PERMISSIONS=1` in the environment of the Pi that launches them. It is off by default. In that mode Pi's guards (for example cc-safety-net, commit-guard) do not apply, because the child is Claude Code, not Pi.
+
+**Private state.** The Claude sentinel files (the child's last reply) live in `$XDG_STATE_HOME/pi-subagents/run/claude-<id>/` (default `~/.local/state/pi-subagents/`): folders 0700, files 0600, the folder is made exclusively, and it is removed when the child ends (stale ones older than a day are removed at the next Claude launch). Launch scripts are 0700. Nothing is written to `/tmp`.
+
+**Tools a child gets.** A child never gets a tool its parent is denied: the parent's `PI_DENY_TOOLS` is passed on (also on `resume`), on top of the agent's `spawning: false` and `deny-tools`. A Pi child has `--tools` only when the agent sets `tools`.
+
+**Repo-local config.** A repo's `.pi/agent` folder becomes the child's config folder, and a repo's `.pi/settings.json` supplies `hc-subagents` settings (`childExtensions`, `defaultModel`, `providerMap`), only when the repo is trusted:
+
+- Pi's own trust list `<agent dir>/trust.json` has `true` for the repo or a parent folder (nearest entry wins; `false` blocks), or the repo or a parent folder is a line in `~/.config/pi-subagents/trusted-repos` (one absolute path per line, `#` comments); and
+- for `.pi/agent`: the folder, `settings.json`, `models.json`, `auth.json` and the entries of `extensions/` are owned by you and not writable by group or others.
+
+Trust files must be owned by you and not group/other-writable. When a `.pi/agent` folder is not used, the child uses your own agent folder and the launch result says why. To trust a repo:
+
+```bash
+mkdir -p ~/.config/pi-subagents && echo /path/to/repo >> ~/.config/pi-subagents/trusted-repos
+```
+
 
 ---
 

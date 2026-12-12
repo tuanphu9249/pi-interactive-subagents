@@ -38,8 +38,12 @@ export function getRexSplitChildCount(): number {
   return splitChildren.length;
 }
 
+/**
+ * The session for `-s`. Rex 1.0 sets only REX_BLOCK in a pane, and accepts a
+ * block id where a session goes, so the parent block stands in.
+ */
 export function rexSession(): string {
-  return process.env.REX_SESSION?.trim() ?? "";
+  return process.env.REX_SESSION?.trim() || process.env.REX_BLOCK?.trim() || "";
 }
 
 export function rexParentBlock(): string {
@@ -48,7 +52,7 @@ export function rexParentBlock(): string {
 
 /** True when this process runs in a Rex terminal. `rex` on PATH is checked by the caller. */
 export function hasRexEnv(): boolean {
-  return rexSession() !== "" && rexParentBlock() !== "";
+  return rexParentBlock() !== "";
 }
 
 function parseJson(text: string): any {

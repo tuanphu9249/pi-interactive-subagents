@@ -13,7 +13,7 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --test test/test.ts"
+    "test": "node --test test/test.ts test/system-prompt-mode.test.ts test/security.test.ts test/security-index.test.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.5.1",
